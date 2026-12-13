@@ -8,7 +8,6 @@ use std::cmp::max;
 use std::fs::File;
 use std::io::{BufWriter, Cursor};
 use std::process::Command;
-use std::sync::Arc;
 use usvg::fontdb;
 
 #[rustfmt::skip]
@@ -18,19 +17,36 @@ mod extra;
 
 const IMAGE_SIZE: u32 = 300;
 
-static GLOBAL_FONTDB: Lazy<Arc<fontdb::Database>> = Lazy::new(|| {
+static GLOBAL_FONTS: Lazy<usvg::FontdbResolver> = Lazy::new(|| {
     if let Ok(()) = log::set_logger(&LOGGER) {
         log::set_max_level(log::LevelFilter::Warn);
     }
 
     let mut fontdb = fontdb::Database::new();
-    fontdb.load_fonts_dir("tests/fonts");
+    // Load fonts in a deterministic order.
+    let mut font_paths: Vec<_> = std::fs::read_dir("tests/fonts")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ttf" | "ttc" | "otf" | "otc" | "TTF" | "TTC" | "OTF" | "OTC")
+            )
+        })
+        .collect();
+    font_paths.sort();
+    for path in font_paths {
+        if let Err(e) = fontdb.load_font_file(&path) {
+            log::warn!("Failed to load '{}' cause {}.", path.display(), e);
+        }
+    }
     fontdb.set_serif_family("Noto Serif");
     fontdb.set_sans_serif_family("Noto Sans");
     fontdb.set_cursive_family("Yellowtail");
     fontdb.set_fantasy_family("Sedgwick Ave Display");
     fontdb.set_monospace_family("Noto Mono");
-    Arc::new(fontdb)
+    usvg::FontdbResolver::new(move || fontdb)
 });
 
 pub fn render(name: &str) -> usize {
@@ -55,7 +71,6 @@ pub fn render_inner(name: &str, test_mode: TestMode) -> usize {
     let make_ref = std::env::var("MAKE_REF").is_ok();
 
     let opt = usvg::Options {
-        fontdb: GLOBAL_FONTDB.clone(),
         resources_dir: Some(
             std::path::PathBuf::from(&svg_path)
                 .parent()
@@ -67,7 +82,11 @@ pub fn render_inner(name: &str, test_mode: TestMode) -> usize {
 
     let tree = {
         let svg_data = std::fs::read(&svg_path).unwrap();
-        usvg::Tree::from_data(&svg_data, &opt).unwrap()
+        let resolvers = usvg::Resolvers {
+            font: &*GLOBAL_FONTS,
+            ..usvg::Resolvers::default()
+        };
+        usvg::Tree::from_data(&svg_data, &opt, &resolvers).unwrap()
     };
 
     let size;

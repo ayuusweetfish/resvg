@@ -5,6 +5,8 @@ use crate::OptionLog;
 
 pub struct Context {
     pub max_bbox: tiny_skia::IntRect,
+    /// The part of the target pixmap that contributes to the final image.
+    pub needed_bbox: tiny_skia::IntRect,
 }
 
 pub fn render_nodes(
@@ -59,7 +61,53 @@ fn render_group(
         return Some(());
     }
 
-    let bbox = group.layer_bounding_box().transform(transform)?;
+    let rest = if group.filters().is_empty() {
+        tiny_skia::Transform::identity()
+    } else {
+        let sx = transform.sx.hypot(transform.ky);
+        let sy = transform.kx.hypot(transform.sy);
+        tiny_skia::Transform::from_row(
+            transform.sx / sx,
+            transform.ky / sx,
+            transform.kx / sy,
+            transform.sy / sy,
+            0.0,
+            0.0,
+        )
+    };
+    let inv_rest = rest.invert()?;
+
+    let layer_ctx = Context {
+        max_bbox: ctx.max_bbox.to_rect().transform(inv_rest)?.round_out()?,
+        needed_bbox: ctx.needed_bbox.to_rect().transform(inv_rest)?.round_out()?,
+    };
+    let (layer, ibbox) = render_layer(group, &layer_ctx, inv_rest.pre_concat(transform))?;
+
+    let paint = tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(
+            layer.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear,
+            group.opacity().get(),
+            tiny_skia::Transform::from_translate(ibbox.x() as f32, ibbox.y() as f32),
+        ),
+        blend_mode: convert_blend_mode(group.blend_mode()),
+        anti_alias: true,
+        ..tiny_skia::Paint::default()
+    };
+    let path = tiny_skia::PathBuilder::from_rect(ibbox.to_rect());
+    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, rest, None);
+
+    Some(())
+}
+
+/// Renders an isolated group into a new layer, returning it and its position.
+fn render_layer(
+    group: &usvg::Group,
+    ctx: &Context,
+    transform: tiny_skia::Transform,
+) -> Option<(tiny_skia::Pixmap, tiny_skia::IntRect)> {
+    let bbox = group.layer_bounding_box()?.transform(transform)?;
 
     let mut ibbox = if group.filters().is_empty() {
         // Convert group bbox into an integer one, expanding each side outwards by 2px
@@ -85,10 +133,10 @@ fn render_group(
         crate::geom::fit_to_rect(bbox, ctx.max_bbox)?
     };
 
-    // Make sure our layer is not bigger than 4x the canvas size.
-    // This is required to prevent huge layers.
+    // Without filters, every pixel of the layer only affects the same pixel of the target,
+    // so the parts that don't contribute to the final image can be skipped.
     if group.filters().is_empty() {
-        ibbox = crate::geom::fit_to_rect(ibbox, ctx.max_bbox)?;
+        ibbox = crate::geom::fit_to_rect(ibbox, ctx.needed_bbox)?;
     }
 
     let shift_ts = {
@@ -104,6 +152,10 @@ fn render_group(
     };
 
     let transform = shift_ts.pre_concat(transform);
+    let ctx = &Context {
+        max_bbox: ctx.max_bbox.translate(-ibbox.x(), -ibbox.y())?,
+        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
+    };
 
     let mut sub_pixmap = tiny_skia::Pixmap::new(ibbox.width(), ibbox.height())
         .log_none(|| log::warn!("Failed to allocate a group layer for: {:?}.", ibbox))?;
@@ -124,22 +176,7 @@ fn render_group(
         crate::mask::apply(mask, ctx, transform, &mut sub_pixmap);
     }
 
-    let paint = tiny_skia::PixmapPaint {
-        opacity: group.opacity().get(),
-        blend_mode: convert_blend_mode(group.blend_mode()),
-        quality: tiny_skia::FilterQuality::Nearest,
-    };
-
-    pixmap.draw_pixmap(
-        ibbox.x(),
-        ibbox.y(),
-        sub_pixmap.as_ref(),
-        &paint,
-        tiny_skia::Transform::identity(),
-        None,
-    );
-
-    Some(())
+    Some((sub_pixmap, ibbox))
 }
 
 pub fn convert_blend_mode(mode: usvg::BlendMode) -> tiny_skia::BlendMode {
@@ -160,6 +197,7 @@ pub fn convert_blend_mode(mode: usvg::BlendMode) -> tiny_skia::BlendMode {
         usvg::BlendMode::Saturation => tiny_skia::BlendMode::Saturation,
         usvg::BlendMode::Color => tiny_skia::BlendMode::Color,
         usvg::BlendMode::Luminosity => tiny_skia::BlendMode::Luminosity,
+        usvg::BlendMode::PlusLighter => tiny_skia::BlendMode::Plus,
     }
 }
 
@@ -170,7 +208,9 @@ mod tests {
     #[test]
     fn filter_bbox_outside_int_rect() {
         let svg = r#"<svg filter="url(#f)"><filter id="f" x="2em"><feFlood/></filter><path d="M0 0H1e8V1"/></svg>"#;
-        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let tree =
+            usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+                .unwrap();
         let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
 
         // Just make sure we don't panic.

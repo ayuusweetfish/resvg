@@ -5,21 +5,17 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-use fontdb::{Database, ID};
 use harfrust::ShapeOptions;
 use kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
-use skrifa::MetadataProvider;
-use skrifa::Tag;
-use skrifa::prelude::Size;
-use skrifa::raw::TableProvider;
 use strict_num::NonZeroPositiveF32;
 use tiny_skia_path::{NonZeroRect, Transform};
 use unicode_script::UnicodeScript;
 
+use super::cache::{FontCache, FontInstance, with_optical_sizing};
 use crate::tree::{BBox, IsValidLength};
 use crate::{
     AlignmentBaseline, ApproxZeroUlps, BaselineShift, DominantBaseline, Fill, FillRule, Font,
-    FontResolver, GlyphId, LengthAdjust, PaintOrder, Path, ShapeRendering, Stroke, Text,
+    FontKey, FontResolver, GlyphId, LengthAdjust, PaintOrder, Path, ShapeRendering, Stroke, Text,
     TextAnchor, TextChunk, TextDecorationStyle, TextFlow, TextPath, TextSpan, WritingMode,
 };
 
@@ -45,9 +41,9 @@ pub struct PositionedGlyph {
     pub id: GlyphId,
     /// The text from the original string that corresponds to that glyph.
     pub text: String,
-    /// The ID of the font the glyph should be taken from. Can be used with the
-    /// [font database of the tree](crate::Tree::fontdb) this glyph is part of.
-    pub font: ID,
+    /// The font the glyph should be taken from. Its data is available via
+    /// [`Tree::font`](crate::Tree::font).
+    pub font: FontKey,
 }
 
 impl PositionedGlyph {
@@ -94,32 +90,13 @@ impl PositionedGlyph {
         &self,
         x: f32,
         y: f32,
-        x_min: f32,
-        y_min: f32,
+        bearing_x: f32,
+        bearing_y: f32,
         pixels_per_em: f32,
         height: f32,
     ) -> Transform {
-        // In contrast to CBDT, we also need to look at the outline bbox of the glyph and add a shift if necessary.
-        let bbox_x_shift = -x_min;
-
-        let bbox_y_shift = if y_min.approx_zero_ulps(4) {
-            // For unknown reasons, using Apple Color Emoji will lead to a vertical shift on MacOS, but this shift
-            // doesn't seem to be coming from the font and most likely is somehow hardcoded. On Windows,
-            // this shift will not be applied. However, if this shift is not applied the emojis are a bit
-            // too high up when being together with other text, so we try to imitate this.
-            // See also https://github.com/harfbuzz/harfbuzz/issues/2679#issuecomment-1345595425
-            // So whenever the y-shift is 0, we approximate this vertical shift that seems to be produced by it.
-            // This value seems to be pretty close to what is happening on MacOS.
-            // We can still remove this if it turns out to be a problem, but Apple Color Emoji is pretty
-            // much the only `sbix` font out there and they all seem to have a y-shift of 0, so it
-            // makes sense to keep it.
-            0.128 * self.units_per_em as f32
-        } else {
-            -y_min
-        };
-
         self.transform()
-            .pre_concat(Transform::from_translate(bbox_x_shift, bbox_y_shift))
+            .pre_translate(bearing_x, -bearing_y)
             .pre_concat(Transform::from_scale(
                 self.units_per_em as f32 / pixels_per_em,
                 self.units_per_em as f32 / pixels_per_em,
@@ -165,13 +142,13 @@ pub struct Span {
     pub positioned_glyphs: Vec<PositionedGlyph>,
     /// An underline text decoration of the span.
     /// Needs to be rendered before all glyphs.
-    pub underline: Option<Path>,
+    pub underline: Option<Box<Path>>,
     /// An overline text decoration of the span.
     /// Needs to be rendered before all glyphs.
-    pub overline: Option<Path>,
+    pub overline: Option<Box<Path>>,
     /// A line-through text decoration of the span.
     /// Needs to be rendered after all glyphs.
-    pub line_through: Option<Path>,
+    pub line_through: Option<Box<Path>>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +157,7 @@ struct GlyphCluster {
     codepoint: char,
     width: f32,
     advance: f32,
+    text_length_spacing: f32,
     ascent: f32,
     descent: f32,
     has_relative_shift: bool,
@@ -201,24 +179,33 @@ impl GlyphCluster {
 
 pub(crate) fn layout_text(
     text_node: &Text,
-    resolver: &FontResolver,
-    fontdb: &mut Arc<fontdb::Database>,
+    resolver: &dyn FontResolver,
+    fonts: &mut FontCache,
 ) -> Option<(Vec<Span>, NonZeroRect)> {
-    let mut fonts_cache: FontsCache = HashMap::new();
-
     for chunk in &text_node.chunks {
         for span in &chunk.spans {
-            if !fonts_cache.contains_key(&span.font) {
-                if let Some(font) = (resolver.select_font)(&span.font, fontdb)
-                    .and_then(|id| fontdb.load_font(id, &span.font.variations))
-                {
-                    fonts_cache.insert(span.font.clone(), Arc::new(font));
+            if !fonts.resolved.contains_key(&span.font) {
+                let Some(key) = resolver.select_font(&span.font) else {
+                    log::warn!(
+                        "No match for '{}' font-family.",
+                        span.font
+                            .families
+                            .iter()
+                            .map(|f| f.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    continue;
+                };
+
+                if let Some(font) = resolve_font(key, &span.font.variations, resolver, fonts) {
+                    fonts.resolved.insert(span.font.clone(), Arc::new(font));
                 }
             }
         }
     }
 
-    let mut spans = vec![];
+    let mut spans = Vec::with_capacity(text_node.chunks.iter().map(|c| c.spans.len()).sum());
     let mut char_offset = 0;
     let mut last_x = 0.0;
     let mut last_y = 0.0;
@@ -229,7 +216,7 @@ pub(crate) fn layout_text(
             TextFlow::Path(_) => (0.0, 0.0),
         };
 
-        let mut clusters = process_chunk(chunk, &fonts_cache, resolver, fontdb);
+        let mut clusters = process_chunk(chunk, resolver, fonts);
         if clusters.is_empty() {
             char_offset += chunk.text.chars().count();
             continue;
@@ -245,7 +232,7 @@ pub(crate) fn layout_text(
             chunk,
             char_offset,
             text_node.writing_mode,
-            &fonts_cache,
+            &fonts.resolved,
             &mut clusters,
         );
 
@@ -257,7 +244,7 @@ pub(crate) fn layout_text(
         }
 
         for span in &chunk.spans {
-            let font = match fonts_cache.get(&span.font) {
+            let font = match fonts.resolved.get(&span.font) {
                 Some(v) => v,
                 None => continue,
             };
@@ -293,7 +280,7 @@ pub(crate) fn layout_text(
                     convert_decoration(offset, span, font, decoration, &decoration_spans, span_ts)
                 {
                     bbox = bbox.expand(path.data.bounds());
-                    underline = Some(path);
+                    underline = Some(Box::new(path));
                 }
             }
 
@@ -307,7 +294,7 @@ pub(crate) fn layout_text(
                     convert_decoration(offset, span, font, decoration, &decoration_spans, span_ts)
                 {
                     bbox = bbox.expand(path.data.bounds());
-                    overline = Some(path);
+                    overline = Some(Box::new(path));
                 }
             }
 
@@ -321,7 +308,7 @@ pub(crate) fn layout_text(
                     convert_decoration(offset, span, font, decoration, &decoration_spans, span_ts)
                 {
                     bbox = bbox.expand(path.data.bounds());
-                    line_through = Some(path);
+                    line_through = Some(Box::new(path));
                 }
             }
 
@@ -490,16 +477,16 @@ pub(crate) fn convert_decoration(
     let mut path_data = builder.finish()?;
     path_data = path_data.transform(transform)?;
 
-    Path::new(
-        String::new(),
+    Some(Path::new(
+        Box::default(),
         span.visible,
         decoration.fill.take(),
         decoration.stroke.take(),
-        PaintOrder::default(),
+        decoration.paint_order,
         ShapeRendering::default(),
         Arc::new(path_data),
         Transform::default(),
-    )
+    ))
 }
 
 /// A text decoration span.
@@ -545,6 +532,29 @@ fn clusters_length(clusters: &[GlyphCluster]) -> f32 {
     clusters.iter().fold(0.0, |w, cluster| w + cluster.advance)
 }
 
+fn resolve_relative_shifts(
+    text: &Text,
+    chunk: &TextChunk,
+    offset: usize,
+    clusters: &[GlyphCluster],
+) -> (Vec<(f32, f32)>, Vec<usize>) {
+    // `dx` and `dy` shift a character and all the characters after it in logical order,
+    // while the clusters are in visual order, which differs in right-to-left text.
+    let mut logical_order: Vec<usize> = (0..clusters.len()).collect();
+    logical_order.sort_by_key(|&i| clusters[i].byte_idx.value());
+
+    let mut shifts = vec![(0.0, 0.0); clusters.len()];
+    let (mut shift_x, mut shift_y) = (0.0, 0.0);
+    for &i in &logical_order {
+        let cp = offset + clusters[i].byte_idx.code_point_at(&chunk.text);
+        shift_x += text.dx.get(cp).cloned().unwrap_or(0.0);
+        shift_y += text.dy.get(cp).cloned().unwrap_or(0.0);
+        shifts[i] = (shift_x, shift_y);
+    }
+
+    (shifts, logical_order)
+}
+
 fn resolve_clusters_positions_horizontal(
     text: &Text,
     chunk: &TextChunk,
@@ -552,23 +562,40 @@ fn resolve_clusters_positions_horizontal(
     writing_mode: WritingMode,
     clusters: &mut [GlyphCluster],
 ) -> (f32, f32) {
-    let mut x = process_anchor(chunk.anchor, clusters_length(clusters));
-    let mut y = 0.0;
+    let (mut shifts, logical_order) = resolve_relative_shifts(text, chunk, offset, clusters);
+    let first = logical_order[0];
+    let last = logical_order[logical_order.len() - 1];
 
-    for cluster in clusters {
-        let cp = offset + cluster.byte_idx.code_point_at(&chunk.text);
-        if let (Some(dx), Some(dy)) = (text.dx.get(cp), text.dy.get(cp)) {
-            if writing_mode == WritingMode::LeftToRight {
-                x += dx;
-                y += dy;
-            } else {
-                y -= dx;
-                x += dy;
-            }
-            cluster.has_relative_shift = !dx.approx_zero_ulps(4) || !dy.approx_zero_ulps(4);
+    // Vertical text is laid out horizontally and rotated by 90 degrees afterwards.
+    if writing_mode == WritingMode::TopToBottom {
+        for shift in &mut shifts {
+            *shift = (shift.1, -shift.0);
         }
+    }
 
-        cluster.transform = cluster.transform.pre_translate(x, y);
+    for i in 1..clusters.len() {
+        if shifts[i] != shifts[i - 1] {
+            clusters[i].has_relative_shift = true;
+        }
+    }
+
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut advance = 0.0;
+    for (cluster, (shift_x, _)) in clusters.iter().zip(&shifts) {
+        let start = advance + shift_x;
+        let end = start + cluster.advance - cluster.text_length_spacing;
+        left = left.min(start).min(end);
+        right = right.max(start).max(end);
+        advance += cluster.advance;
+    }
+
+    let mut x = shifts[first].0 - left + process_anchor(chunk.anchor, right - left);
+
+    for (cluster, (shift_x, shift_y)) in clusters.iter_mut().zip(&shifts) {
+        let cp = offset + cluster.byte_idx.code_point_at(&chunk.text);
+
+        cluster.transform = cluster.transform.pre_translate(x + shift_x, *shift_y);
 
         if let Some(angle) = text.rotate.get(cp).cloned() {
             if !angle.approx_zero_ulps(4) {
@@ -580,7 +607,7 @@ fn resolve_clusters_positions_horizontal(
         x += cluster.advance;
     }
 
-    (x, y)
+    (x + shifts[last].0, shifts[last].1)
 }
 
 // Baseline resolving in SVG is a mess.
@@ -638,7 +665,7 @@ fn resolve_clusters_positions_path(
     let mut last_x = 0.0;
     let mut last_y = 0.0;
 
-    let mut dy = 0.0;
+    let (shifts, _) = resolve_relative_shifts(text, chunk, char_offset, clusters);
 
     // In the text path mode, chunk's x/y coordinates provide an additional offset along the path.
     // The X coordinate is used in a horizontal mode, and Y in vertical.
@@ -650,8 +677,8 @@ fn resolve_clusters_positions_path(
     let start_offset =
         chunk_offset + path.start_offset + process_anchor(chunk.anchor, clusters_length(clusters));
 
-    let normals = collect_normals(text, chunk, clusters, &path.path, char_offset, start_offset);
-    for (cluster, normal) in clusters.iter_mut().zip(normals) {
+    let normals = collect_normals(text, clusters, &shifts, &path.path, start_offset);
+    for ((cluster, normal), (_, dy)) in clusters.iter_mut().zip(normals).zip(shifts) {
         let (x, y, angle) = match normal {
             Some(normal) => (normal.x, normal.y, normal.angle),
             None => {
@@ -673,7 +700,6 @@ fn resolve_clusters_positions_path(
         cluster.transform = cluster.transform.pre_rotate_at(angle, half_width, 0.0);
 
         let cp = char_offset + cluster.byte_idx.code_point_at(&chunk.text);
-        dy += text.dy.get(cp).cloned().unwrap_or(0.0);
 
         let baseline_shift = chunk_span_at(chunk, cluster.byte_idx)
             .map(|span| {
@@ -726,25 +752,20 @@ pub(crate) struct PathNormal {
 
 fn collect_normals(
     text: &Text,
-    chunk: &TextChunk,
     clusters: &[GlyphCluster],
+    shifts: &[(f32, f32)],
     path: &tiny_skia_path::Path,
-    char_offset: usize,
     offset: f32,
 ) -> Vec<Option<PathNormal>> {
     let mut offsets = Vec::with_capacity(clusters.len());
     let mut normals = Vec::with_capacity(clusters.len());
     {
         let mut advance = offset;
-        for cluster in clusters {
+        for (cluster, (shift_x, _)) in clusters.iter().zip(shifts) {
             // Clusters should be rotated by the x-midpoint x baseline position.
             let half_width = cluster.width / 2.0;
 
-            // Include relative position.
-            let cp = char_offset + cluster.byte_idx.code_point_at(&chunk.text);
-            advance += text.dx.get(cp).cloned().unwrap_or(0.0);
-
-            let offset = advance + half_width;
+            let offset = advance + shift_x + half_width;
 
             // Clusters outside the path have no normals.
             if offset < 0.0 {
@@ -861,9 +882,8 @@ fn collect_normals(
 /// but not the text layouting. So all clusters are in the 0x0 position.
 fn process_chunk(
     chunk: &TextChunk,
-    fonts_cache: &FontsCache,
-    resolver: &FontResolver,
-    fontdb: &mut Arc<fontdb::Database>,
+    resolver: &dyn FontResolver,
+    fonts: &mut FontCache,
 ) -> Vec<GlyphCluster> {
     // The way this function works is a bit tricky.
     //
@@ -903,7 +923,7 @@ fn process_chunk(
 
     let mut glyphs = Vec::new();
     for span in &chunk.spans {
-        let font = match fonts_cache.get(&span.font) {
+        let font = match fonts.resolved.get(&span.font) {
             Some(v) => v.clone(),
             None => continue,
         };
@@ -913,11 +933,11 @@ fn process_chunk(
             font,
             span.small_caps,
             span.apply_kerning,
-            &span.font.variations,
+            &span.font,
             span.font_size.get(),
             span.font_optical_sizing,
             resolver,
-            fontdb,
+            fonts,
         );
 
         // Do nothing with the first run.
@@ -1020,6 +1040,7 @@ fn apply_length_adjust(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
 
             for i in cluster_indexes {
                 clusters[i].advance = clusters[i].width + factor;
+                clusters[i].text_length_spacing = factor;
             }
         } else {
             let factor = target_width / width;
@@ -1172,7 +1193,7 @@ fn form_glyph_clusters(glyphs: &[Glyph], text: &str, font_size: f32) -> GlyphClu
             span_ts: Transform::default(),
             units_per_em: glyph.font.units_per_em.get(),
             font_size,
-            font: glyph.font.id,
+            font: glyph.font.key,
             text: glyph.text.clone(),
             id: glyph.id,
         });
@@ -1193,6 +1214,7 @@ fn form_glyph_clusters(glyphs: &[Glyph], text: &str, font_size: f32) -> GlyphClu
         codepoint: byte_idx.char_from(text),
         width,
         advance,
+        text_length_spacing: 0.0,
         ascent: font.ascent(font_size),
         descent: font.descent(font_size),
         has_relative_shift: false,
@@ -1203,119 +1225,90 @@ fn form_glyph_clusters(glyphs: &[Glyph], text: &str, font_size: f32) -> GlyphClu
     }
 }
 
-pub(crate) trait DatabaseExt {
-    fn load_font(&self, id: ID, variations: &[crate::FontVariation]) -> Option<ResolvedFont>;
-    fn has_char(&self, id: ID, c: char) -> bool;
-}
+#[inline(never)]
+fn resolve_font(
+    key: FontKey,
+    variations: &[crate::FontVariation],
+    resolver: &dyn FontResolver,
+    fonts: &mut FontCache,
+) -> Option<ResolvedFont> {
+    let font = &fonts
+        .load(key, resolver)?
+        .instance(variations.iter().copied())
+        .font;
+    let metrics = font.metrics();
 
-impl DatabaseExt for Database {
-    #[inline(never)]
-    fn load_font(&self, id: ID, variations: &[crate::FontVariation]) -> Option<ResolvedFont> {
-        self.with_face_data(id, |data, face_index| -> Option<ResolvedFont> {
-            let font = skrifa::FontRef::from_index(data, face_index).ok()?;
-
-            // For variable fonts, metrics depend on the position in the design space,
-            // so resolve the requested variations to a normalized location first.
-            // Metrics are always in font units, so the size stays unscaled.
-            let location = font.axes().location(
-                variations
-                    .iter()
-                    .map(|v| (Tag::from_be_bytes(v.tag), v.value)),
-            );
-            let coords = location.coords();
-            let metrics = font.metrics(Size::unscaled(), &location);
-
-            // Reject fonts with an out-of-range unitsPerEm, like `ttf-parser` did.
-            if !(16..=16384).contains(&metrics.units_per_em) {
-                return None;
-            }
-            let units_per_em = NonZeroU16::new(metrics.units_per_em)?;
-
-            let ascent = metrics.ascent;
-            let descent = metrics.descent;
-
-            let x_height = metrics
-                .x_height
-                .filter(|x| *x > 0.0)
-                .and_then(|x| u16::try_from(x.round() as i32).ok())
-                .and_then(NonZeroU16::new);
-            let x_height = match x_height {
-                Some(height) => height,
-                None => {
-                    // If not set - fallback to height * 45%.
-                    // 45% is what Firefox uses.
-                    u16::try_from(((ascent - descent) * 0.45).round() as i32)
-                        .ok()
-                        .and_then(NonZeroU16::new)?
-                }
-            };
-
-            let line_through = metrics.strikeout;
-            let line_through_position = match line_through {
-                Some(metrics) => metrics.offset.round() as i16,
-                None => x_height.get() as i16 / 2,
-            };
-
-            let (underline_position, underline_thickness) = match metrics.underline {
-                Some(metrics) => {
-                    let thickness = u16::try_from(metrics.thickness.round() as i32)
-                        .ok()
-                        .and_then(NonZeroU16::new)
-                        // `skrifa` guarantees that units_per_em is > 0
-                        .unwrap_or_else(|| NonZeroU16::new(units_per_em.get() / 12).unwrap());
-
-                    (metrics.offset.round() as i16, thickness)
-                }
-                None => (
-                    -(units_per_em.get() as i16) / 9,
-                    NonZeroU16::new(units_per_em.get() / 12).unwrap(),
-                ),
-            };
-
-            // 0.2 and 0.4 are generic offsets used by some applications (Inkscape/librsvg).
-            let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i16;
-            let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i16;
-
-            // TODO: Consider upstreaming into skrifa
-            if let Ok(os2) = font.os2() {
-                subscript_offset = os2.y_subscript_y_offset();
-                superscript_offset = os2.y_superscript_y_offset();
-            }
-            if let (Ok(mvar), true) = (font.mvar(), !coords.is_empty()) {
-                use skrifa::raw::tables::mvar::tags::*;
-                let metric_delta =
-                    |tag| mvar.metric_delta(tag, coords).unwrap_or_default().to_f32();
-
-                subscript_offset += metric_delta(SBYO).round() as i16;
-                superscript_offset += metric_delta(SPYO).round() as i16;
-            }
-
-            Some(ResolvedFont {
-                id,
-                units_per_em,
-                ascent: ascent.round() as i16,
-                descent: descent.round() as i16,
-                x_height,
-                underline_position,
-                underline_thickness,
-                line_through_position,
-                subscript_offset,
-                superscript_offset,
-            })
-        })?
+    // Reject fonts with an out-of-range unitsPerEm, like `ttf-parser` did.
+    if !(16..=16384).contains(&metrics.raw_units_per_em) {
+        return None;
     }
+    let units_per_em = NonZeroU16::new(metrics.raw_units_per_em)?;
 
-    #[inline(never)]
-    fn has_char(&self, id: ID, c: char) -> bool {
-        let res = self.with_face_data(id, |font_data, face_index| -> Option<bool> {
-            let font = skrifa::FontRef::from_index(font_data, face_index).ok()?;
-            let char_map = skrifa::charmap::Charmap::new(&font);
-            char_map.map(c)?;
-            Some(true)
-        });
+    let line = metrics.h_line().unwrap_or_default();
+    let ascent = line.ascender.to_f32();
+    let descent = line.descender.to_f32();
 
-        res == Some(Some(true))
-    }
+    let x_height = metrics
+        .x_height
+        .map(|x| x.to_f32())
+        .filter(|x| *x > 0.0)
+        .and_then(|x| u16::try_from(x.round() as i32).ok())
+        .and_then(NonZeroU16::new);
+    let x_height = match x_height {
+        Some(height) => height,
+        None => {
+            // If not set - fallback to height * 45%.
+            // 45% is what Firefox uses.
+            u16::try_from(((ascent - descent) * 0.45).round() as i32)
+                .ok()
+                .and_then(NonZeroU16::new)?
+        }
+    };
+
+    let style_metrics = font.style_metrics();
+
+    let line_through_position = match style_metrics.strike_through {
+        Some(metrics) => metrics.position.to_f32().round() as i16,
+        None => x_height.get() as i16 / 2,
+    };
+
+    let (underline_position, underline_thickness) = match style_metrics.underline {
+        Some(metrics) => {
+            let thickness = u16::try_from(metrics.thickness.to_f32().round() as i32)
+                .ok()
+                .and_then(NonZeroU16::new)
+                .unwrap_or_else(|| NonZeroU16::new(units_per_em.get() / 12).unwrap());
+
+            (metrics.position.to_f32().round() as i16, thickness)
+        }
+        None => (
+            -(units_per_em.get() as i16) / 9,
+            NonZeroU16::new(units_per_em.get() / 12).unwrap(),
+        ),
+    };
+
+    // The defaults from CSS Inline 3: one fifth of the font size for `sub`, one third for `super`.
+    let subscript_offset = match style_metrics.subscript {
+        Some(metrics) => metrics.y_offset.to_f32().round() as i16,
+        None => (units_per_em.get() as f32 / 5.0).round() as i16,
+    };
+    let superscript_offset = match style_metrics.superscript {
+        Some(metrics) => metrics.y_offset.to_f32().round() as i16,
+        None => (units_per_em.get() as f32 / 3.0).round() as i16,
+    };
+
+    Some(ResolvedFont {
+        key,
+        units_per_em,
+        ascent: ascent.round() as i16,
+        descent: descent.round() as i16,
+        x_height,
+        underline_position,
+        underline_thickness,
+        line_through_position,
+        subscript_offset,
+        superscript_offset,
+    })
 }
 
 /// Text shaping with font fallback.
@@ -1324,26 +1317,27 @@ pub(crate) fn shape_text(
     font: Arc<ResolvedFont>,
     small_caps: bool,
     apply_kerning: bool,
-    variations: &[crate::FontVariation],
+    span_font: &Font,
     font_size: f32,
     font_optical_sizing: crate::FontOpticalSizing,
-    resolver: &FontResolver,
-    fontdb: &mut Arc<fontdb::Database>,
+    resolver: &dyn FontResolver,
+    fonts: &mut FontCache,
 ) -> Vec<Glyph> {
+    let variations = &span_font.variations;
+    let shaping_variations = with_optical_sizing(variations, font_optical_sizing, font_size);
+
     let mut glyphs = shape_text_with_font(
         text,
         font.clone(),
         small_caps,
         apply_kerning,
-        variations,
-        font_size,
-        font_optical_sizing,
-        fontdb,
+        shaping_variations.clone(),
+        fonts,
     )
     .unwrap_or_default();
 
     // Remember all fonts used for shaping.
-    let mut used_fonts = vec![font.id];
+    let mut used_fonts = vec![font.key];
 
     // Loop until all glyphs become resolved or until no more fonts are left.
     'outer: loop {
@@ -1356,8 +1350,10 @@ pub(crate) fn shape_text(
         }
 
         if let Some(c) = missing {
-            let fallback_font = match (resolver.select_fallback)(c, &used_fonts, fontdb)
-                .and_then(|id| fontdb.load_font(id, variations))
+            let fallback_font = match resolver
+                .select_fallback(c, span_font, &used_fonts)
+                .filter(|key| !used_fonts.contains(key))
+                .and_then(|key| resolve_font(key, variations, resolver, fonts))
             {
                 Some(v) => Arc::new(v),
                 None => break 'outer,
@@ -1369,10 +1365,8 @@ pub(crate) fn shape_text(
                 fallback_font.clone(),
                 small_caps,
                 apply_kerning,
-                variations,
-                font_size,
-                font_optical_sizing,
-                fontdb,
+                shaping_variations.clone(),
+                fonts,
             )
             .unwrap_or_default();
 
@@ -1399,7 +1393,7 @@ pub(crate) fn shape_text(
             }
 
             // Remember this font.
-            used_fonts.push(fallback_font.id);
+            used_fonts.push(fallback_font.key);
         } else {
             break 'outer;
         }
@@ -1429,119 +1423,110 @@ fn shape_text_with_font(
     font: Arc<ResolvedFont>,
     small_caps: bool,
     apply_kerning: bool,
-    variations: &[crate::FontVariation],
-    font_size: f32,
-    font_optical_sizing: crate::FontOpticalSizing,
-    fontdb: &fontdb::Database,
+    variations: impl IntoIterator<Item = crate::FontVariation>,
+    fonts: &mut FontCache,
 ) -> Option<Vec<Glyph>> {
-    fontdb.with_face_data(font.id, |font_data, face_index| -> Option<Vec<Glyph>> {
-        use harfrust::{Feature, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation};
+    use harfrust::{Buffer, Feature, ShapePlan, ShapePlanKey, ShaperFont, Tag};
 
-        use crate::text::OPSZ;
+    let FontInstance {
+        font: hr_font,
+        plans,
+        ..
+    } = fonts.get(font.key)?.instance(variations);
 
-        let hr_font = harfrust::FontRef::from_index(font_data, face_index).ok()?;
+    let bidi_info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+    let paragraph = &bidi_info.paragraphs[0];
+    let line = paragraph.range.clone();
 
-        // Build the list of variations to apply
-        let mut variations: Vec<Variation> = variations
-            .iter()
-            .map(|v| Variation {
-                tag: Tag::from_be_bytes(v.tag),
-                value: v.value,
-            })
-            .collect();
+    let mut glyphs = Vec::new();
 
-        // Automatic optical sizing: if font-optical-sizing is auto and the font has
-        // an 'opsz' axis that isn't explicitly set, auto-set it to match font size.
-        // This matches browser behavior (CSS font-optical-sizing: auto).
-        if font_optical_sizing == crate::FontOpticalSizing::Auto {
-            let has_explicit_opsz = variations.iter().any(|v| v.tag == *b"opsz");
-            if !has_explicit_opsz && hr_font.axes().get_by_tag(OPSZ).is_some() {
-                variations.push(Variation {
-                    tag: OPSZ,
-                    value: font_size,
-                });
+    let shaper = ShaperFont::new(hr_font);
+
+    let mut features = Vec::new();
+    if small_caps {
+        features.push(Feature::new(Tag::new(b"smcp"), 1, ..));
+    }
+    if !apply_kerning {
+        features.push(Feature::new(Tag::new(b"kern"), 0, ..));
+    }
+
+    let (levels, runs) = bidi_info.visual_runs(paragraph, line);
+    for run in runs.iter() {
+        let sub_text = &text[run.clone()];
+        if sub_text.is_empty() {
+            continue;
+        }
+
+        let ltr = levels[run.start].is_ltr();
+        let direction = if ltr {
+            harfrust::Direction::LeftToRight
+        } else {
+            harfrust::Direction::RightToLeft
+        };
+
+        let mut buffer = Buffer::new();
+        buffer.push_str(sub_text);
+        buffer.set_direction(direction);
+
+        // TODO: explicitly set language?
+        buffer.guess_segment_properties();
+
+        let key = ShapePlanKey::new(hr_font, buffer.script(), direction)
+            .language(buffer.language())
+            .features(&features);
+        let plan = match plans.iter().position(|plan| key.matches(plan)) {
+            Some(index) => &plans[index],
+            None => {
+                plans.push(ShapePlan::new(
+                    hr_font,
+                    direction,
+                    buffer.script(),
+                    buffer.language(),
+                    &features,
+                ));
+                plans.last()?
             }
-        }
+        };
 
-        let bidi_info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
-        let paragraph = &bidi_info.paragraphs[0];
-        let line = paragraph.range.clone();
+        harfrust::shape(
+            &shaper,
+            &mut buffer,
+            ShapeOptions::new().features(&features).plan(Some(plan)),
+        )
+        .ok()?;
 
-        let mut glyphs = Vec::new();
+        let positions = buffer.glyph_positions();
+        let infos = buffer.glyph_infos();
 
-        // A shaper instance is only needed to apply variations.
-        let instance_data = (!variations.is_empty())
-            .then(|| ShaperInstance::from_variations(&hr_font, &variations));
-        let shaper_data = ShaperData::new(&hr_font);
-        let shaper = shaper_data
-            .shaper(&hr_font)
-            .instance(instance_data.as_ref())
-            .build();
+        for i in 0..buffer.len() {
+            let pos = positions[i];
+            let info = infos[i];
+            let idx = run.start + info.cluster as usize;
 
-        let mut features = Vec::new();
-        if small_caps {
-            features.push(Feature::new(Tag::new(b"smcp"), 1, ..));
-        }
-        if !apply_kerning {
-            features.push(Feature::new(Tag::new(b"kern"), 0, ..));
-        }
+            let start = info.cluster as usize;
 
-        let (levels, runs) = bidi_info.visual_runs(paragraph, line);
-        for run in runs.iter() {
-            let sub_text = &text[run.clone()];
-            if sub_text.is_empty() {
-                continue;
-            }
-
-            let ltr = levels[run.start].is_ltr();
-            let direction = if ltr {
-                harfrust::Direction::LeftToRight
+            let end = if ltr {
+                i.checked_add(1)
             } else {
-                harfrust::Direction::RightToLeft
-            };
-
-            let mut buffer = UnicodeBuffer::new();
-            buffer.push_str(sub_text);
-            buffer.set_direction(direction);
-
-            // TODO: explicitly set language?
-            buffer.guess_segment_properties();
-
-            let output = shaper.shape(buffer, ShapeOptions::new().features(&features));
-
-            let positions = output.glyph_positions();
-            let infos = output.glyph_infos();
-
-            for i in 0..output.len() {
-                let pos = positions[i];
-                let info = infos[i];
-                let idx = run.start + info.cluster as usize;
-
-                let start = info.cluster as usize;
-
-                let end = if ltr {
-                    i.checked_add(1)
-                } else {
-                    i.checked_sub(1)
-                }
-                .and_then(|last| infos.get(last))
-                .map_or(sub_text.len(), |info| info.cluster as usize);
-
-                glyphs.push(Glyph {
-                    byte_idx: ByteIndex::new(idx),
-                    cluster_len: end.checked_sub(start).unwrap_or(0), // TODO: can fail?
-                    text: sub_text[start..end].to_string(),
-                    id: GlyphId(info.glyph_id),
-                    dx: pos.x_offset,
-                    dy: pos.y_offset,
-                    width: pos.x_advance,
-                    font: font.clone(),
-                });
+                i.checked_sub(1)
             }
-        }
+            .and_then(|last| infos.get(last))
+            .map_or(sub_text.len(), |info| info.cluster as usize);
 
-        Some(glyphs)
-    })?
+            glyphs.push(Glyph {
+                byte_idx: ByteIndex::new(idx),
+                cluster_len: end.checked_sub(start).unwrap_or(0), // TODO: can fail?
+                text: sub_text[start..end].to_string(),
+                id: GlyphId(info.glyph_id),
+                dx: pos.x_offset,
+                dy: pos.y_offset,
+                width: pos.x_advance,
+                font: font.clone(),
+            });
+        }
+    }
+
+    Some(glyphs)
 }
 
 /// An iterator over glyph clusters.
@@ -1652,7 +1637,7 @@ impl Glyph {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResolvedFont {
-    pub(crate) id: ID,
+    pub(crate) key: FontKey,
 
     units_per_em: NonZeroU16,
 

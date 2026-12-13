@@ -41,6 +41,7 @@ NOTE: This list is not final. This just things I was able to find so far. Patche
 ### Added
 
 - [ ] `refX` and `refY` [properties](https://www.w3.org/TR/SVG2/struct.html#SymbolAttributes) to the [`symbol`](https://www.w3.org/TR/SVG2/struct.html#SymbolElement) element.
+- [x] `x`, `y`, `width` and `height` [geometry properties](https://www.w3.org/TR/SVG2/struct.html#SymbolElement) on the [`symbol`](https://www.w3.org/TR/SVG2/struct.html#SymbolElement) element.
 - [x] An [`auto`](https://www.w3.org/TR/SVG2/geometry.html#Sizing) variant to [`image`](https://www.w3.org/TR/SVG2/embedded.html#ImageElement) element's `width` and `height` properties.
 - [ ] A `lang` attribute. The same as `xml:lang`, but without the namespace.
 
@@ -74,6 +75,7 @@ NOTE: This list is not final. This just things I was able to find so far. Patche
 
 - [ ] A [`transform-box`](https://www.w3.org/TR/css-transforms-1/#transform-box) property.
 - [x] A [`transform-origin`](https://www.w3.org/TR/css-transforms-1/#transform-origin-property) property.
+- [x] A [`transform`](https://www.w3.org/TR/SVG2/coords.html#ViewBoxAttribute) on the outermost `svg` element, applied outside the `viewBox` mapping.
 - [ ] A [`vector-effect`](https://www.w3.org/TR/SVG2/coords.html#VectorEffects) property.
 
 ### Changed
@@ -94,7 +96,7 @@ NOTE: This list is not final. This just things I was able to find so far. Patche
 
 ### Added
 
-- [ ] A [`pathLength`](https://www.w3.org/TR/SVG2/paths.html#PathLengthAttribute) attribute to all [basic shapes](https://www.w3.org/TR/SVG2/shapes.html).
+- [x] A [`pathLength`](https://www.w3.org/TR/SVG2/paths.html#PathLengthAttribute) attribute to all [basic shapes](https://www.w3.org/TR/SVG2/shapes.html).
 
 ### Changed
 
@@ -109,7 +111,7 @@ NOTE: This list is not final. This just things I was able to find so far. Patche
 Basically everything from [CSS Text Module Level 3](https://www.w3.org/TR/css-text-3/).
 
 - [ ] WOFF font support is required now.
-- [ ] A [`path`](https://www.w3.org/TR/SVG2/text.html#TextPathElementPathAttribute) property to [`textPath`](https://www.w3.org/TR/SVG2/text.html#TextPathElement).
+- [x] A [`path`](https://www.w3.org/TR/SVG2/text.html#TextPathElementPathAttribute) property to [`textPath`](https://www.w3.org/TR/SVG2/text.html#TextPathElement).
 - [ ] A [`side`](https://www.w3.org/TR/SVG2/text.html#TextPathElementSideAttribute) property to [`textPath`](https://www.w3.org/TR/SVG2/text.html#TextPathElement).
 - [ ] A [`font-feature-settings`](https://www.w3.org/TR/css-fonts-3/#propdef-font-feature-settings) property.
 - [x] A [`font-kerning`](https://www.w3.org/TR/css-fonts-3/#propdef-font-kerning) property.
@@ -193,6 +195,7 @@ Basically everything from [CSS Text Module Level 3](https://www.w3.org/TR/css-te
 - [x] (partial support) A [`paint-order`](https://www.w3.org/TR/SVG2/painting.html#PaintOrder) property.
 - [x] `context-fill` and `context-stroke` variants to the [`<paint>`](https://www.w3.org/TR/SVG2/painting.html#SpecifyingPaint) type.
 - [x] A [`mix-blend-mode`](https://www.w3.org/TR/compositing-1/#mix-blend-mode) property.
+- [x] A `plus-lighter` variant to the [`mix-blend-mode`](https://drafts.csswg.org/compositing-2/#mix-blend-mode) property.
 - [x] An [`isolation`](https://www.w3.org/TR/compositing-1/#isolation) property.
 - [ ] `left`, `center` and `right` variants to `refX` and `refY` properties of the [`marker`](https://www.w3.org/TR/SVG2/painting.html#MarkerElement) element.
 - [x] An `auto-start-reverse` variant to [`orient`](https://www.w3.org/TR/SVG2/painting.html#OrientAttribute) property of the [`marker`](https://www.w3.org/TR/SVG2/painting.html#MarkerElement) element
@@ -252,6 +255,7 @@ Basically everything from [CSS Text Module Level 3](https://www.w3.org/TR/css-te
 - [x] [Filter functions](https://www.w3.org/TR/filter-effects-1/#filter-functions).
 - [x] New [blend modes](https://www.w3.org/TR/compositing-1/#ltblendmodegt) to [`feBlend`](https://www.w3.org/TR/filter-effects-1/#feBlendElement) element.
 - [ ] A [`no-composite`](https://www.w3.org/TR/filter-effects-1/#element-attrdef-feblend-no-composite) property to [`feBlend`](https://www.w3.org/TR/filter-effects-1/#feBlendElement) element.
+- [x] A `lighter` variant to the [`operator`](https://www.w3.org/TR/filter-effects-1/#element-attrdef-fecomposite-operator) attribute of the [`feComposite`](https://www.w3.org/TR/filter-effects-1/#feCompositeElement) element.
 
 ### Changed
 
